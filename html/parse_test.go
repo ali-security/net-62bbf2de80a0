@@ -542,3 +542,110 @@ func TestDepthLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestDuplicateAttributes checks that only the first occurrence of an
+// attribute name is used when building the tree, as browsers do. Otherwise a
+// later duplicate can change how the parser interprets the document (e.g.
+// whether an annotation-xml element is an HTML integration point), so that the
+// tree a sanitizer inspects differs from the tree a browser builds from the
+// rendered output (CVE-2026-27136).
+func TestDuplicateAttributes(t *testing.T) {
+	findElements := func(doc *Node, namespace, data string) []*Node {
+		var found []*Node
+		var walk func(*Node)
+		walk = func(n *Node) {
+			if n.Type == ElementNode && n.Namespace == namespace && n.Data == data {
+				found = append(found, n)
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		return found
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{
+			"annotation-xml encoding",
+			`<math><annotation-xml encoding="x" encoding="text/html"><style><img src=x onerror=alert(1)></style></annotation-xml></math>`,
+		},
+		{
+			"annotation-xml encoding, different case",
+			`<math><annotation-xml encoding="x" ENCODING="text/html"><style><img src=x onerror=alert(1)></style></annotation-xml></math>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := Parse(strings.NewReader(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			annotations := findElements(doc, "math", "annotation-xml")
+			if len(annotations) != 1 {
+				t.Fatalf("got %d annotation-xml elements, want 1", len(annotations))
+			}
+			if got := annotations[0].Attr; len(got) != 1 || got[0].Key != "encoding" || got[0].Val != "x" {
+				t.Errorf("annotation-xml attributes: got %v, want [encoding=\"x\"]", got)
+			}
+			// The annotation-xml element is not an HTML integration point, so
+			// <style> stays in the MathML namespace and <img> breaks out of
+			// foreign content as an HTML element, as it does in browsers.
+			if styles := findElements(doc, "", "style"); len(styles) != 0 {
+				t.Errorf("got %d HTML style elements, want 0", len(styles))
+			}
+			imgs := findElements(doc, "", "img")
+			if len(imgs) != 1 {
+				t.Fatalf("got %d HTML img elements, want 1", len(imgs))
+			}
+			if imgs[0].Parent == nil || imgs[0].Parent.Data != "body" {
+				t.Errorf("img parent: got %v, want body", imgs[0].Parent)
+			}
+
+			var b strings.Builder
+			if err := Render(&b, doc); err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(strings.ToLower(b.String()), "encoding="); n != 1 {
+				t.Errorf("rendered %q has %d encoding attributes, want 1", b.String(), n)
+			}
+		})
+	}
+
+	t.Run("input type in table", func(t *testing.T) {
+		// Browsers use type="text" and foster-parent the input out of the
+		// table; the later type="hidden" must not keep it inside the table.
+		doc, err := Parse(strings.NewReader(`<table><input type="text" type="hidden"></table>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs := findElements(doc, "", "input")
+		if len(inputs) != 1 {
+			t.Fatalf("got %d input elements, want 1", len(inputs))
+		}
+		if got := inputs[0].Attr; len(got) != 1 || got[0].Key != "type" || got[0].Val != "text" {
+			t.Errorf("input attributes: got %v, want [type=\"text\"]", got)
+		}
+		if p := inputs[0].Parent; p == nil || p.Data != "body" {
+			t.Errorf("input parent: got %v, want body", p)
+		}
+	})
+
+	t.Run("same attribute on separate elements", func(t *testing.T) {
+		doc, err := Parse(strings.NewReader(`<p id="a" ID="b"></p><p id="c"></p>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := findElements(doc, "", "p")
+		if len(ps) != 2 {
+			t.Fatalf("got %d p elements, want 2", len(ps))
+		}
+		for i, want := range []string{"a", "c"} {
+			if got := ps[i].Attr; len(got) != 1 || got[0].Key != "id" || got[0].Val != want {
+				t.Errorf("p #%d attributes: got %v, want [id=%q]", i, got, want)
+			}
+		}
+	})
+}
