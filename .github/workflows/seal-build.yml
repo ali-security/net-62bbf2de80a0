@@ -1,0 +1,135 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated Go test names to run instead of the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Produce module zip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/modzip" "$RUNNER_TEMP/build_output" "$RUNNER_TEMP/modtree"
+          cat > "$RUNNER_TEMP/modzip/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$RUNNER_TEMP/modzip" && go mod init example.com/modzip && GOFLAGS=-mod=mod go get golang.org/x/mod@v0.28.0)
+          # Copy the module tree without this workflow file, which is Seal CI plumbing and not part of the module.
+          git ls-files -z | grep -zv '^\.github/workflows/seal-build\.yml$' | xargs -0 cp --parents -t "$RUNNER_TEMP/modtree"
+          (cd "$RUNNER_TEMP/modzip" && go run . golang.org/x/net v0.45.0 "$RUNNER_TEMP/modtree" "$RUNNER_TEMP/build_output/v0.45.0.zip")
+          unzip -l "$RUNNER_TEMP/build_output/v0.45.0.zip" | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/build_output/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: |
+          set -uo pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            go test -v -run "^($(echo "$FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            status=${PIPESTATUS[0]}
+            [ "$status" -eq 0 ] || exit "$status"
+            for t in $FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            grep -c '^--- PASS' "$RUNNER_TEMP/scoped.log" | sed 's/^/scoped tests passed: /'
+            exit 0
+          fi
+          go test -json ./... > "$RUNNER_TEMP/test.json"
+          status=$?
+          python3 - "$RUNNER_TEMP/test.json" <<'EOF'
+          import json, sys, collections
+          out = collections.defaultdict(list)
+          res = {}
+          pkgs = {}
+          for line in open(sys.argv[1]):
+              line = line.strip()
+              if not line.startswith("{"):
+                  print(line)
+                  continue
+              e = json.loads(line)
+              key = (e.get("Package"), e.get("Test"))
+              a = e.get("Action")
+              if a == "output":
+                  out[key].append(e.get("Output", ""))
+              elif a in ("pass", "fail", "skip"):
+                  if e.get("Test"):
+                      res[key] = a
+                  else:
+                      pkgs[e.get("Package")] = a
+          for p in sorted(pkgs):
+              print(f"{pkgs[p]:5} {p}")
+          fails = [k for k, v in res.items() if v == "fail"]
+          for k in fails:
+              print(f"=== FAILED {k[0]} {k[1]}")
+              sys.stdout.write("".join(out[k]))
+          for p, v in pkgs.items():
+              if v == "fail":
+                  sys.stdout.write("".join(out[(p, None)][-40:]))
+          skips = collections.defaultdict(list)
+          for k, v in res.items():
+              if v != "skip":
+                  continue
+              reason = ""
+              for l in out[k]:
+                  s = l.strip()
+                  if s and not s.startswith(("=== ", "--- SKIP")):
+                      reason = s.split(": ", 1)[-1] if ".go:" in s else s
+              skips[reason or "(no message)"].append(f"{k[0].removeprefix('golang.org/x/net/')}.{k[1]}")
+          print("\n==== SKIPPED TESTS (grouped by reason) ====")
+          for reason, names in sorted(skips.items(), key=lambda x: -len(x[1])):
+              shown = ", ".join(names[:8]) + (f", ... (+{len(names)-8} more)" if len(names) > 8 else "")
+              print(f"SKIP [{len(names)}] {reason[:200]} :: {shown}")
+          c = collections.Counter(res.values())
+          pc = collections.Counter(pkgs.values())
+          print("\n==== TEST SUMMARY ====")
+          print(f"packages: ok={pc['pass']} fail={pc['fail']} no-test-files/skip={pc['skip']}")
+          print(f"tests (incl. subtests): passed={c['pass']} failed={c['fail']} skipped={c['skip']} total={sum(c.values())}")
+          EOF
+          exit $status
